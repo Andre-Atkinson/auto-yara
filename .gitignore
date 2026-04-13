@@ -1,0 +1,6 @@
+download_log.txt
+yara_rules/
+.auto-yara.manifest.json
+.env
+*.enc
+!*.example
