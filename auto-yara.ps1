@@ -1,5 +1,5 @@
 param(
-    [string]$CatalogUrl = "https://www.ransomware.live/yara",
+    [string]$CatalogUrl = "https://ransomware.live/yara",
     [string]$TargetDir = "C:\temp\Yara",
     [string]$LogFile,
     [switch]$SkipCleanup,
@@ -372,6 +372,10 @@ function Update-VeeamConfiguredJob {
         $needsRebuild = $currentLocations.Count -ne $desiredPaths.Count -or @(Compare-Object -ReferenceObject $desiredPaths -DifferenceObject $currentLocations -CaseSensitive).Count -gt 0
 
         if ($needsRebuild) {
+            if ($resolvedJob.IsRunning) {
+                throw "Veeam file copy job '$($resolvedJob.Name)' is currently running and cannot be rebuilt until it finishes."
+            }
+
             $jobName = $resolvedJob.Name
             $jobDescription = $resolvedJob.Description
             Remove-VBRJob -Job $resolvedJob -Confirm:$false -ErrorAction Stop
@@ -398,6 +402,13 @@ function Update-VeeamConfiguredJob {
             $message = "Veeam job '$($resolvedJob.Name)' already matches the current rule file set."
             Write-Host "[+] $message"
             Write-LogEntry "INFO - $message"
+        }
+
+        if ($resolvedJob.IsRunning) {
+            $message = "Veeam job '$($resolvedJob.Name)' is already running. Skipping duplicate start request."
+            Write-Host "[+] $message"
+            Write-LogEntry "INFO - $message"
+            return
         }
 
         $startResult = Start-VBRJob -Job $resolvedJob -RunAsync -ErrorAction Stop

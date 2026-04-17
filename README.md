@@ -1,6 +1,6 @@
-
-# 🔐 YARA Rule Downloader for Ransomware.Live API
-
+.
+\auto-yara.ps1 \
+   [-CatalogUrl "https://ransomware.live/yara"] \
 This PowerShell script automates the download of YARA rule files from [ransomware.live](https://ransomware.live). It discovers the currently published rule links from the public YARA catalog page, downloads them directly into a target directory, logs success and failure, and keeps a small manifest so stale managed files can be cleaned up on the next run.
 
 ---
