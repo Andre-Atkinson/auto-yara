@@ -4,7 +4,12 @@ param(
     [string]$LogFile,
     [switch]$SkipCleanup,
     [string]$EnvPath = ".\.env",
-    [switch]$SkipVeeamJobStart
+    [switch]$SkipVeeamJobStart,
+    [switch]$CreateJob,
+    [string]$CreateJobTargetHost,
+    [string]$CreateJobTargetDir,
+    [string]$CreateJobSourceHost,
+    [string]$CreateJobDescription
 )
 
 $scriptRoot = if ($PSScriptRoot) {
@@ -230,6 +235,147 @@ function Resolve-VeeamSourceHost {
     return $null
 }
 
+function Resolve-VeeamServerByName {
+    param(
+        [string]$ServerName,
+        [string]$Purpose,
+        [string]$Type
+    )
+
+    $candidateServers = @(Get-VBRServer)
+
+    if ($Type) {
+        $candidateServers = @($candidateServers | Where-Object { $_.Type.ToString() -eq $Type })
+    }
+
+    $matches = @($candidateServers | Where-Object { $_.Name -ceq $ServerName })
+
+    if ($matches.Count -eq 1) {
+        return $matches[0]
+    }
+
+    if ($matches.Count -gt 1) {
+        throw "Multiple Veeam servers matched $Purpose '$ServerName'. Use a unique Veeam server name."
+    }
+
+    return $null
+}
+
+function Get-ManagedRulePaths {
+    param(
+        [string]$SourceDir,
+        [string[]]$ManagedFiles
+    )
+
+    return @($ManagedFiles | ForEach-Object {
+        [System.IO.Path]::GetFullPath((Join-Path $SourceDir $_))
+    } | Sort-Object -Unique)
+}
+
+function Resolve-VeeamSourceHostForCreate {
+    param(
+        [string]$SourceHostName
+    )
+
+    if ($SourceHostName) {
+        $configuredSourceHost = Resolve-VeeamServerByName -ServerName $SourceHostName -Purpose 'CreateJobSourceHost' -Type 'Windows'
+        if ($configuredSourceHost) {
+            return $configuredSourceHost
+        }
+
+        throw "Configured CreateJobSourceHost '$SourceHostName' was not found among managed Windows servers."
+    }
+
+    $localHostNames = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    [void]$localHostNames.Add($env:COMPUTERNAME)
+
+    try {
+        [void]$localHostNames.Add([System.Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName)
+    } catch {
+    }
+
+    try {
+        $computerSystem = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
+        if ($computerSystem.Domain) {
+            [void]$localHostNames.Add("$($env:COMPUTERNAME).$($computerSystem.Domain)")
+        }
+    } catch {
+    }
+
+    $windowsServers = @(Get-VBRServer | Where-Object { $_.Type.ToString() -eq 'Windows' })
+    $nameMatch = $windowsServers | Where-Object {
+        $_.Name -in $localHostNames
+    } | Select-Object -First 1
+
+    if ($nameMatch) {
+        return $nameMatch
+    }
+
+    if ($windowsServers.Count -eq 1) {
+        return $windowsServers[0]
+    }
+
+    throw 'Could not auto-resolve the Windows source host for the new job. Pass -CreateJobSourceHost.'
+}
+
+function New-VeeamConfiguredJob {
+    param(
+        [pscustomobject]$ConnectionSettings,
+        [string]$SourceDir,
+        [string[]]$ManagedFiles,
+        [string]$TargetHostName,
+        [string]$TargetDirectory,
+        [string]$SourceHostName,
+        [string]$JobDescription
+    )
+
+    if (-not $ConnectionSettings.JobName) {
+        throw 'VEEAM_JOB_NAME is required when -CreateJob is used.'
+    }
+
+    if (-not $TargetHostName) {
+        throw 'CreateJobTargetHost is required when -CreateJob is used.'
+    }
+
+    if (-not $TargetDirectory) {
+        throw 'CreateJobTargetDir is required when -CreateJob is used.'
+    }
+
+    $sourceHost = Resolve-VeeamSourceHostForCreate -SourceHostName $SourceHostName
+    $targetHost = Resolve-VeeamServerByName -ServerName $TargetHostName -Purpose 'CreateJobTargetHost'
+
+    if (-not $targetHost) {
+        throw "Configured CreateJobTargetHost '$TargetHostName' was not found among managed Veeam servers."
+    }
+
+    $desiredPaths = Get-ManagedRulePaths -SourceDir $SourceDir -ManagedFiles $ManagedFiles
+    $missingPaths = @($desiredPaths | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+    if ($missingPaths.Count -gt 0) {
+        throw "Cannot create '$($ConnectionSettings.JobName)' because the following rule files are missing: $($missingPaths -join ', ')"
+    }
+
+    $addJobParameters = @{
+        Name = $ConnectionSettings.JobName
+        Type = 'Files'
+        SourceServer = $sourceHost
+        Server = $targetHost
+        Folder = $TargetDirectory
+        Objects = $desiredPaths
+        ErrorAction = 'Stop'
+    }
+
+    if ($JobDescription) {
+        $addJobParameters['Description'] = $JobDescription
+    }
+
+    $newJob = Add-VBRCopyJob @addJobParameters
+    $message = "Created Veeam job '$($newJob.Name)' with $($desiredPaths.Count) rule file object(s)."
+    Write-Host "[+] $message"
+    Write-LogEntry "INFO - $message"
+
+    return $newJob
+}
+
 function Format-VeeamJobSummary {
     param(
         [object[]]$Jobs
@@ -315,7 +461,12 @@ function Update-VeeamConfiguredJob {
     param(
         [string]$Path,
         [string]$SourceDir,
-        [string[]]$ManagedFiles
+        [string[]]$ManagedFiles,
+        [switch]$CreateJob,
+        [string]$CreateJobTargetHost,
+        [string]$CreateJobTargetDir,
+        [string]$CreateJobSourceHost,
+        [string]$CreateJobDescription
     )
 
     if (-not $ManagedFiles -or $ManagedFiles.Count -eq 0) {
@@ -329,6 +480,18 @@ function Update-VeeamConfiguredJob {
         $connectionSettings = Connect-VeeamServerSession -Path $Path
         $jobs = Get-VeeamJobs
         $resolvedJob = Resolve-VeeamJob -ConnectionSettings $connectionSettings -Jobs $jobs
+        $desiredPaths = Get-ManagedRulePaths -SourceDir $SourceDir -ManagedFiles $ManagedFiles
+
+        $missingPaths = @($desiredPaths | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
+        if ($missingPaths.Count -gt 0) {
+            throw "Cannot update the configured Veeam job because the following rule files are missing: $($missingPaths -join ', ')"
+        }
+
+        if (-not $resolvedJob) {
+            if ($CreateJob) {
+                $resolvedJob = New-VeeamConfiguredJob -ConnectionSettings $connectionSettings -SourceDir $SourceDir -ManagedFiles $ManagedFiles -TargetHostName $CreateJobTargetHost -TargetDirectory $CreateJobTargetDir -SourceHostName $CreateJobSourceHost -JobDescription $CreateJobDescription
+            }
+        }
 
         if (-not $resolvedJob) {
             $copyJobs = @($jobs | Where-Object { $_.JobType -eq 'Copy' -or $_.IsFileCopy() })
@@ -357,15 +520,6 @@ function Update-VeeamConfiguredJob {
         $targetDir = $resolvedJob.TargetDir.ToString()
         if (-not $targetDir) {
             throw "Could not resolve the target directory for '$($resolvedJob.Name)'."
-        }
-
-        $desiredPaths = @($ManagedFiles | ForEach-Object {
-            [System.IO.Path]::GetFullPath((Join-Path $SourceDir $_))
-        } | Sort-Object -Unique)
-
-        $missingPaths = @($desiredPaths | Where-Object { -not (Test-Path -LiteralPath $_ -PathType Leaf) })
-        if ($missingPaths.Count -gt 0) {
-            throw "Cannot update '$($resolvedJob.Name)' because the following rule files are missing: $($missingPaths -join ', ')"
         }
 
         $currentLocations = @($resolvedJob.GetObjectsInJob() | ForEach-Object { $_.Location } | Sort-Object -Unique)
@@ -528,7 +682,7 @@ try {
 
     if (-not $SkipVeeamJobStart -and (Test-Path -LiteralPath $resolvedEnvPath)) {
         try {
-            Update-VeeamConfiguredJob -Path $resolvedEnvPath -SourceDir $targetPath -ManagedFiles $currentManagedFiles
+            Update-VeeamConfiguredJob -Path $resolvedEnvPath -SourceDir $targetPath -ManagedFiles $currentManagedFiles -CreateJob:$CreateJob -CreateJobTargetHost $CreateJobTargetHost -CreateJobTargetDir $CreateJobTargetDir -CreateJobSourceHost $CreateJobSourceHost -CreateJobDescription $CreateJobDescription
         } catch {
             Write-LogEntry "WARN - Veeam job sync failed - $($_.Exception.Message)"
             Write-Host "[!] Veeam job sync failed - $($_.Exception.Message)"

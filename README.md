@@ -58,6 +58,11 @@ This PowerShell script automates the download of YARA rule files from [ransomwar
   [-LogFile ".\download_log.txt"] \
    [-SkipCleanup] \
    [-EnvPath ".\.env"] \
+   [-CreateJob] \
+   [-CreateJobTargetHost "linux-target.example.com"] \
+   [-CreateJobTargetDir "/incoming/yara"] \
+   [-CreateJobSourceHost "veeam-proxy.example.com"] \
+   [-CreateJobDescription "Managed by auto-yara.ps1"] \
    [-SkipVeeamJobStart]
 ```
 
@@ -66,6 +71,11 @@ This PowerShell script automates the download of YARA rule files from [ransomwar
 - `LogFile`: Path to the audit log.
 - `SkipCleanup`: Keeps older managed files instead of removing rules that disappeared from the source catalog.
 - `EnvPath`: Path to the Veeam PowerShell settings file.
+- `CreateJob`: When the configured Veeam job is missing, create it instead of only logging a warning.
+- `CreateJobTargetHost`: Required with `-CreateJob` when the job does not already exist. Managed Veeam target host name used for the new file copy job.
+- `CreateJobTargetDir`: Required with `-CreateJob` when the job does not already exist. Target folder used for the new file copy job.
+- `CreateJobSourceHost`: Optional Windows source host override for job creation. If omitted, the script tries to match the current machine automatically.
+- `CreateJobDescription`: Optional description applied when the job is auto-created.
 - `SkipVeeamJobStart`: Downloads rules but skips the Veeam job object sync and job start step.
 
 ---
@@ -96,6 +106,7 @@ If `.env` is present and `-SkipVeeamJobStart` is not used, the main script will:
 
 - connect with `Connect-VBRServer`,
 - resolve `VEEAM_JOB_NAME` exactly, or `VEEAM_JOB_ID` if you set it,
+- optionally create the configured file copy job when it is missing and `-CreateJob` is used,
 - replace the existing file copy job objects with the current downloaded rule files,
 - start the resolved file copy job,
 - print the currently available `Copy` jobs when the configured job cannot be found.
@@ -108,6 +119,16 @@ Supported `.env` settings:
 - `VEEAM_JOB_ID`: Optional exact job ID override. Avoid this for rebuilt file copy jobs because the ID changes when the job is recreated.
 - `VEEAM_USERNAME`: Veeam account name. If you provide only `username`, the script uses `.\username` when connecting.
 - `VEEAM_PASSWORD_FILE`: Path to the encrypted password file.
+
+Example create run:
+
+```powershell
+.\auto-yara.ps1 -CreateJob -CreateJobTargetHost "linux-target.example.com" -CreateJobTargetDir "/incoming/yara"
+```
+
+Optional source host and description can be supplied only on the runs that need creation.
+
+If `-CreateJob` is omitted, the script keeps the current behavior and only logs that the configured job was not found.
 
 ---
 
